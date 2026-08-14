@@ -2,18 +2,24 @@
 
 import { getSupabaseServerClient } from "@/lib/supabase";
 import { callClaude, claudeConfigured } from "@/lib/claude";
-import type { InterviewConfigRow, InterviewSessionRow, InterviewQuestionResult, Idea } from "@/lib/types";
+import type { InterviewConfigRow, InterviewSessionRow, InterviewQuestionResult, Idea, GoalRow, SelectedIdea } from "@/lib/types";
 
-export async function startInterview(clientUuid: string): Promise<InterviewQuestionResult> {
+export async function startInterview(clientUuid: string, interviewId?: string): Promise<InterviewQuestionResult> {
   const supabase = getSupabaseServerClient();
+  const sessionPayload: any = {
+    client_uuid: clientUuid,
+    current_block: 1,
+    status: "in_progress",
+    answers: {},
+  };
+
+  if (interviewId) {
+    sessionPayload.interview_id = interviewId;
+  }
+
   const { data: session, error: sessionError } = await supabase
     .from("interview_sessions")
-    .insert({
-      client_uuid: clientUuid,
-      current_block: 1,
-      status: "in_progress",
-      answers: {},
-    })
+    .insert(sessionPayload)
     .select("*")
     .single();
 
@@ -103,22 +109,85 @@ export async function submitAnswer(
   return getNextQuestion(updatedSession);
 }
 
-export async function loadExistingSession(clientUuid: string): Promise<InterviewQuestionResult | null> {
+export async function loadExistingSession(clientUuid: string, interviewId?: string): Promise<InterviewQuestionResult | null> {
   const supabase = getSupabaseServerClient();
-  const { data: session, error: sessionError } = await supabase
+  let query = supabase
     .from("interview_sessions")
     .select("*")
     .eq("client_uuid", clientUuid)
     .eq("status", "in_progress")
     .order("created_at", { ascending: false })
-    .limit(1)
-    .single();
+    .limit(1);
+
+  if (interviewId) {
+    query = query.eq("interview_id", interviewId);
+  }
+
+  const { data: session, error: sessionError } = await query.single();
 
   if (sessionError || !session) {
     return null;
   }
 
   return getNextQuestion(session as InterviewSessionRow);
+}
+
+export async function hasCompletedInterviews(clientUuid: string): Promise<boolean> {
+  const supabase = getSupabaseServerClient();
+  const { data: session, error: sessionError } = await supabase
+    .from("interview_sessions")
+    .select("id")
+    .eq("client_uuid", clientUuid)
+    .eq("status", "completed")
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (sessionError || !session) {
+    return false;
+  }
+
+  return true;
+}
+
+export async function loadUserGoals(clientUuid: string): Promise<GoalRow[]> {
+  const supabase = getSupabaseServerClient();
+  const { data: goals, error: goalsError } = await supabase
+    .from("goals")
+    .select("*")
+    .eq("client_uuid", clientUuid)
+    .order("created_at", { ascending: false });
+
+  if (goalsError || !goals) {
+    return [];
+  }
+
+  return goals as GoalRow[];
+}
+
+export async function saveSelectedIdeasAsGoals(
+  clientUuid: string,
+  analysisId: string,
+  selectedIdeas: SelectedIdea[]
+): Promise<void> {
+  const supabase = getSupabaseServerClient();
+
+  const rows = selectedIdeas.map((idea) => ({
+    client_uuid: clientUuid,
+    title: idea.title,
+    smart_json: {
+      description: idea.description,
+      tags: idea.tags,
+    },
+    source_analysis_id: analysisId,
+    status: "active",
+  }));
+
+  const { error: insertError } = await supabase.from("goals").insert(rows);
+
+  if (insertError) {
+    throw new Error(insertError.message || "Failed to save goals");
+  }
 }
 
 export async function updateAnswer(
@@ -267,25 +336,6 @@ function isPositiveTrigger(answer: string): boolean {
   );
 }
 
-const INTERVIEW_ANALYSIS_SYSTEM_PROMPT = `Ты — карьерный и жизненный стратег. Ты говоришь по-русски. Твоя задача — проанализировать ответы кандидата на интервью и предложить 5 релевантных идей для его дальнейшего пути.
-
-На основе ответов выдели паттерны, сильные стороны, интересы, опыт и ценности. Предложи идеи, которые совпадают с его биографией и предпочтениями.
-
-Формат ответа — строго JSON массив из 5 объектов:
-[
-  {
-    "title": "Краткое название идеи",
-    "description": "Развёрнутое описание идеи, почему она подходит именно этому человеку, какие его ответы это подтверждают. 2-4 предложения на идею. Просчитай и отображай score для каждой идеи, показывай идеи по убыванию score. ",
-    "tags": ["score", "тег2", "тег3"]
-  }
-]
-
-Правила:
-- Отвечай строго на русском.
-- Не используй markdown-разметку, только чистый JSON.
-- Убедись, что JSON валиден.
-- Если информации недостаточно — предложи наиболее правдоподобные идеи на основе имеющихся ответов.`;
-
 function formatAnswersForPrompt(answers: Record<string, Record<string, string>>): string {
   const lines: string[] = [];
   for (const [block, blockAnswers] of Object.entries(answers)) {
@@ -298,19 +348,26 @@ function formatAnswersForPrompt(answers: Record<string, Record<string, string>>)
 }
 
 export async function analyzeInterviewAnswers(
-  clientUuid: string
+  clientUuid: string,
+  interviewId?: string
 ): Promise<{ ideas: Idea[]; answerCount: number }> {
   const supabase = getSupabaseServerClient();
-  const { data: session, error: sessionError } = await supabase
+  let query = supabase
     .from("interview_sessions")
     .select("*")
     .eq("client_uuid", clientUuid)
+    .eq("status", "completed")
     .order("created_at", { ascending: false })
-    .limit(1)
-    .single();
+    .limit(1);
+
+  if (interviewId) {
+    query = query.eq("interview_id", interviewId);
+  }
+
+  const { data: session, error: sessionError } = await query.maybeSingle();
 
   if (sessionError || !session) {
-    throw new Error(sessionError?.message || "No interview session found");
+    throw new Error(sessionError?.message || "No completed interview session found");
   }
 
   const answers = (session.answers as Record<string, Record<string, string>>) || {};
@@ -325,136 +382,55 @@ export async function analyzeInterviewAnswers(
   const profileText = flatAnswers.join(" ").toLowerCase();
   const promptText = flatAnswers.map((text, idx) => `Ответ ${idx + 1}: ${text}`).join("\n");
 
+  let ideas: Idea[];
   if (!claudeConfigured()) {
-    return {
-      ideas: generateFallbackIdeas(profileText, flatAnswers),
-      answerCount,
-    };
-  }
+    ideas = generateFallbackIdeas(profileText, flatAnswers);
+  } else {
+    try {
+      const { data: interview } = await supabase
+        .from("interview")
+        .select("prompt")
+        .eq("id", session.interview_id)
+        .single();
 
-  try {
-    const response = await callClaude(
-      [{ role: "user", text: promptText }],
-      INTERVIEW_ANALYSIS_SYSTEM_PROMPT,
-      { max_tokens: 10000, temperature: 0.7 }
-    );
+      const systemPrompt =
+        interview?.prompt ||
+        "Ты — карьерный и жизненный стратег. Ты говоришь по-русски. Проанализируй ответы и предложи 5 идей в JSON.";
 
-    const cleaned = response.replace(/```json\n?|\n?```/g, "").trim();
-    const parsed = JSON.parse(cleaned) as Idea[];
-    const ideas = Array.isArray(parsed) ? parsed.slice(0, 5) : generateFallbackIdeas(profileText, flatAnswers);
+      const response = await callClaude(
+        [{ role: "user", text: promptText }],
+        systemPrompt,
+        { max_tokens: 10000, temperature: 0.7 }
+      );
 
-    return { ideas, answerCount };
-  } catch (err) {
-    console.error("[interview_analysis] Claude call failed, using fallback:", err);
-    return {
-      ideas: generateFallbackIdeas(profileText, flatAnswers),
-      answerCount,
-    };
-  }
-}
-
-export async function analyzeAnswersFromFile(): Promise<{ ideas: Idea[]; answerCount: number }> {
-  const fs = await import("fs");
-  const path = await import("path");
-  const filePath = path.join(process.cwd(), "idea-extractor-answers-2026-07-27.md");
-  const content = fs.readFileSync(filePath, "utf-8");
-  const parsed = parseMarkdownAnswers(content);
-  return runAnalysis(parsed);
-}
-
-interface ParsedAnswer {
-  block: string;
-  questionNumber: string;
-  questionText: string;
-  answerText: string;
-}
-
-function parseMarkdownAnswers(content: string): ParsedAnswer[] {
-  const results: ParsedAnswer[] = [];
-  const lines = content.split("\n");
-  let currentBlock: string | null = null;
-  let currentQuestionNumber: string | null = null;
-  let currentQuestionText: string | null = null;
-  let answerBuffer: string[] = [];
-
-  const flushAnswer = () => {
-    if (currentBlock && currentQuestionNumber && answerBuffer.length > 0) {
-      const text = answerBuffer.join("\n").trim();
-      if (text) {
-        results.push({
-          block: currentBlock,
-          questionNumber: currentQuestionNumber,
-          questionText: currentQuestionText || "",
-          answerText: text,
-        });
-      }
-    }
-    answerBuffer = [];
-  };
-
-  for (const line of lines) {
-    const blockMatch = line.match(/^## Блок (\d+)\.\s*(.*)/);
-    if (blockMatch) {
-      flushAnswer();
-      currentBlock = blockMatch[1];
-      currentQuestionNumber = null;
-      currentQuestionText = null;
-      continue;
-    }
-
-    const questionMatch = line.match(/^###\s+(\d+)\.\s+(.*)/);
-    if (questionMatch) {
-      flushAnswer();
-      currentQuestionNumber = questionMatch[1];
-      currentQuestionText = questionMatch[2].trim();
-      continue;
-    }
-
-    if (currentBlock && currentQuestionNumber && line.trim()) {
-      answerBuffer.push(line.trim());
+      const cleaned = response.replace(/```json\n?|\n?```/g, "").trim();
+      const parsed = JSON.parse(cleaned) as Idea[];
+      ideas = Array.isArray(parsed) ? parsed.slice(0, 5) : generateFallbackIdeas(profileText, flatAnswers);
+    } catch (err) {
+      console.error("[interview_analysis] Claude call failed, using fallback:", err);
+      ideas = generateFallbackIdeas(profileText, flatAnswers);
     }
   }
-  flushAnswer();
 
-  return results;
-}
+  const { error: insertError } = await supabase
+    .from("interview_analyses")
+    .insert({
+      client_uuid: clientUuid,
+      interview_session_id: session.id,
+      raw_answers: answers,
+      ideas,
+      model_used: claudeConfigured() ? "claude" : "fallback",
+      answer_count: answerCount,
+    });
 
-async function runAnalysis(
-  parsed: ParsedAnswer[]
-): Promise<{ ideas: Idea[]; answerCount: number }> {
-  const answerCount = parsed.length;
-  const profileText = parsed.map((p) => `${p.questionText} ${p.answerText}`).join(" ").toLowerCase();
-  const promptText = parsed
-    .map((p, idx) => `Вопрос ${idx + 1}: ${p.questionText}\nОтвет ${idx + 1}: ${p.answerText}`)
-    .join("\n\n");
-
-  if (!claudeConfigured()) {
-    return {
-      ideas: generateFallbackIdeas(profileText, parsed.map((p) => p.answerText)),
-      answerCount,
-    };
+  if (insertError) {
+    console.error("[interview_analysis] Failed to save analysis:", insertError);
   }
 
-  try {
-    const response = await callClaude(
-      [{ role: "user", text: promptText }],
-      INTERVIEW_ANALYSIS_SYSTEM_PROMPT,
-      { max_tokens: 10000, temperature: 0.7 }
-    );
-
-    const cleaned = response.replace(/```json\n?|\n?```/g, "").trim();
-    const parsedIdeas = JSON.parse(cleaned) as Idea[];
-    const ideas = Array.isArray(parsedIdeas) ? parsedIdeas.slice(0, 5) : generateFallbackIdeas(profileText, parsed.map((p) => p.answerText));
-
-    return { ideas, answerCount };
-  } catch (err) {
-    console.error("[interview_analysis] Claude call failed, using fallback:", err);
-    return {
-      ideas: generateFallbackIdeas(profileText, parsed.map((p) => p.answerText)),
-      answerCount,
-    };
-  }
+  return { ideas, answerCount };
 }
+
+
 
 function generateFallbackIdeas(
   profileText: string,

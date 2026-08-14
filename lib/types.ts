@@ -19,6 +19,7 @@ export interface EntryIntentRow {
 export interface InitClientResponse {
   client_uuid: string;
   display_name?: string | null;
+  email?: string | null;
 }
 
 export interface ClassifyIntentResponse {

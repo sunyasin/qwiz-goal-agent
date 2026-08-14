@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { startInterview, submitAnswer, loadExistingSession, updateAnswer, analyzeAnswersFromFile } from "./actions";
+import { startInterview, submitAnswer, loadExistingSession, updateAnswer, analyzeInterviewAnswers } from "./actions";
 import { supabase } from "@/lib/supabase";
 import type { InterviewQuestionResult, InterviewConfigRow } from "@/lib/types";
 
@@ -399,10 +399,14 @@ export default function InterviewPage() {
             onClick={async () => {
               setAnalyzing(true);
               try {
-                const result = await analyzeAnswersFromFile();
-                localStorage.setItem("interview_analysis", JSON.stringify(result));
                 const clientUuid = localStorage.getItem("client_uuid");
-                window.location.href = clientUuid ? `/analysis?client_uuid=${clientUuid}` : "/analysis";
+                if (!clientUuid) {
+                  throw new Error("Нет client_uuid");
+                }
+                const selectedInterviewId = localStorage.getItem("selected_interview_id");
+                const result = await analyzeInterviewAnswers(clientUuid, selectedInterviewId || undefined);
+                localStorage.setItem("interview_analysis", JSON.stringify(result));
+                window.location.href = `/results?client_uuid=${clientUuid}`;
               } catch (err) {
                 setError(err instanceof Error ? err.message : "Ошибка анализа");
                 setAnalyzing(false);

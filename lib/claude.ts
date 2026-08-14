@@ -100,12 +100,12 @@ export async function callClaude(
   });
 
   // Discriminant narrowing: без tools/thinking первый и единственный блок — TextBlock.
-  const block = response.content[0];
-  if (!block || block.type !== "text") {
+  const textBlock = response.content.find((b) => b.type === "text");
+  if (!textBlock || textBlock.type !== "text") {
     throw new Error("Claude returned no text content");
   }
 
-  const text = block.text.trim();
+  const text = textBlock.text.trim();
   console.log("[claude] real API response received", {
     model,
     textLength: text.length,
